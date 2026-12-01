@@ -14,8 +14,6 @@ env/
 # Downloaded datasets
 /data/
 
-# Experiment output
-/results/
 
 # Packaging and coverage artifacts
 build/

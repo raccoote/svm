@@ -1,0 +1,7 @@
+model,kernel,strategy,train_acc,test_acc,fit_time_s,predict_time_s,n_support_vectors,n_binary_svms
+"SVC (built-in, one-vs-one) linear",linear,"SVC (built-in, one-vs-one)",1.0,0.5261813537675607,0.366772398003377,0.13025544700212777,1763,1225
+OneVsOneClassifier linear,linear,OneVsOneClassifier,1.0,0.5172413793103449,0.74095688899979,4.161016206999193,42092,1225
+OneVsRestClassifier linear,linear,OneVsRestClassifier,1.0,0.3167305236270754,1.1795962739997776,0.5257053719979012,7310,50
+"SVC (built-in, one-vs-one) rbf",rbf,"SVC (built-in, one-vs-one)",0.8702081051478642,0.4623243933588761,0.4162160260020755,0.2758276780077722,1815,1225
+OneVsOneClassifier rbf,rbf,OneVsOneClassifier,0.8773274917853231,0.4559386973180077,0.8387204430036945,17.318916641990654,73285,1225
+OneVsRestClassifier rbf,rbf,OneVsRestClassifier,0.9917853231106243,0.5325670498084292,1.5278903970029205,1.8338427479902748,12541,50

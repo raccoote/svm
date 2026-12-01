@@ -10,10 +10,14 @@ normalization  none / min-max / standard / L2 scaling before PCA
 subsets        training with 1/100, 1/10 (and optionally all) of the training set
 multiclass     one-vs-one vs one-vs-rest
 scratch        our own SVMs (primal, dual, kernel primal) vs scikit-learn
+final          best RBF SVM chosen with CV on a subset, trained once on the whole training
+               set (optionally on the GPU with cuML); not part of ``all``
 =============  ===========================================================================
 
 Unless stated otherwise every model sees the same features: raw pixels -> StandardScaler ->
-PCA keeping 90 % of the variance, fitted on the training set only.
+PCA keeping 90 % of the variance, fitted on the training set only. Every result row has a
+``device`` column: ``kernels``, ``hyperparams`` and ``final`` can train their SVMs on an NVIDIA
+GPU with cuML (``--device gpu``); everything else always runs on the CPU.
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ from svm_assignment.data import (
     Dataset,
     pca_features,
     stratified_subsample,
+    to_features,
 )
 from svm_assignment.scratch_svm import (
     KernelDualSVM,
@@ -49,9 +54,10 @@ from svm_assignment.scratch_svm import (
     OneVsRest,
 )
 
-# Kernel matrices need n^2 * 8 bytes (5000 samples -> 200 MB), so the from-scratch kernel
-# SVMs use at most this many training samples.
-MAX_SCRATCH_SAMPLES = 5000
+# Kernel matrices need n^2 * 8 bytes (10000 samples -> 800 MB), so the from-scratch kernel
+# SVMs use at most this many training samples (on full CIFAR-10: the whole airplane / dog
+# pair, and 1/5 of the training set for the 10-class problem).
+MAX_SCRATCH_SAMPLES = 10000
 
 
 @dataclass
@@ -61,13 +67,42 @@ class Context:
     seed: int = 42
     n_jobs: int = 1
     epochs: int = 30  # only for the from-scratch SVMs
+    device: str = "cpu"  # "gpu": the SVMs of kernels / hyperparams / final run on cuML
 
 
 # --------------------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------------------
-def svc(kernel: str, C: float = 1.0, **kwargs) -> SVC:
+def svc(kernel: str, C: float = 1.0, device: str = "cpu", **kwargs):
+    """scikit-learn's SVC (libsvm) on the CPU, or cuML's SVC (the same SMO-type solver) on an
+    NVIDIA GPU. Both use gamma='scale' by default and train one-vs-one for many classes."""
+    if device == "gpu":
+        try:
+            from cuml.svm import SVC as GpuSVC
+            from cuml.svm import LinearSVC as GpuLinearSVC
+        except ImportError as exc:
+            raise RuntimeError("--device gpu needs RAPIDS cuML, e.g. `pip install cuml-cu13` "
+                               "(Linux or WSL2 with an NVIDIA GPU).") from exc
+        if kernel == "linear":
+            # The dual (SMO) solver needs hours for a linear kernel on overlapping data, also on
+            # the GPU. LinearSVC solves the same problem (hinge loss, ||w||^2, bias not
+            # penalised) in the primal; one-vs-one like SVC. It stores no support vectors.
+            return OneVsOneClassifier(GpuLinearSVC(C=C, loss="hinge", max_iter=10000,
+                                                   tol=1e-5))
+        kwargs.setdefault("decision_function_shape", "ovo")
+        return GpuSVC(kernel=kernel, C=C, cache_size=4096, **kwargs)
     return SVC(kernel=kernel, C=C, cache_size=1000, **kwargs)
+
+
+def scale_gamma(X: np.ndarray) -> float:
+    """The value of gamma="scale", computed once on the whole training set, as libsvm does.
+    Passing it explicitly keeps cuML equal to libsvm: cuML's one-vs-one would compute "scale"
+    again from the images of every pair of classes."""
+    return 1.0 / (X.shape[1] * X.var())
+
+
+def on_gpu(model) -> bool:
+    return type(getattr(model, "estimator", model)).__module__.startswith("cuml")
 
 
 def baselines(n_jobs: int = 1) -> dict:
@@ -82,7 +117,15 @@ def n_support_vectors(model) -> int | None:
     if isinstance(model, SVC):
         return int(model.n_support_.sum())
     if isinstance(model, OneVsOneClassifier | OneVsRestClassifier):
+        if not all(hasattr(e, "n_support_") for e in model.estimators_):
+            return None  # primal linear SVM (GPU)
         return int(sum(e.n_support_.sum() for e in model.estimators_))
+    if on_gpu(model):  # cuML lists the support vectors of every binary SVM
+        sv = model.support_
+        sv = sv.get() if hasattr(sv, "get") else np.asarray(sv)
+        # one-vs-one: each training image counted once, like libsvm;
+        # one-vs-rest: summed over the binary SVMs, like OneVsRestClassifier
+        return int(len(np.unique(sv)) if model.decision_function_shape == "ovo" else len(sv))
     return getattr(model, "n_support_", None)
 
 
@@ -99,6 +142,7 @@ def evaluate(name: str, model, X_train, y_train, X_test, y_test, val=None, **ext
     predict_time = time.perf_counter() - start
     row = {
         "model": name,
+        "device": "gpu" if on_gpu(model) else "cpu",
         **extra,
         "train_acc": float(np.mean(model.predict(X_train) == y_train)),
         "test_acc": float(np.mean(y_pred == y_test)),
@@ -176,12 +220,14 @@ def run_kernels(ctx: Context) -> pd.DataFrame:
                        ctx.out / "pca_variance.png", PCA_VARIANCE,
                        title=f"PCA on standardised pixels ({ds.name})")
 
+    dev = ctx.device
+    g = scale_gamma(X_train)
     models = {
-        "SVM linear": svc("linear"),
-        "SVM poly (degree 2)": svc("poly", degree=2, coef0=1),
-        "SVM poly (degree 3)": svc("poly", degree=3, coef0=1),
-        "SVM rbf": svc("rbf"),
-        "SVM sigmoid": svc("sigmoid"),
+        "SVM linear": svc("linear", device=dev),
+        "SVM poly (degree 2)": svc("poly", device=dev, gamma=g, degree=2, coef0=1),
+        "SVM poly (degree 3)": svc("poly", device=dev, gamma=g, degree=3, coef0=1),
+        "SVM rbf": svc("rbf", device=dev, gamma=g),
+        "SVM sigmoid": svc("sigmoid", device=dev, gamma=g),
         **baselines(ctx.n_jobs),
     }
     rows, preds = [], {}
@@ -207,22 +253,24 @@ def run_kernels(ctx: Context) -> pd.DataFrame:
 def run_hyperparams(ctx: Context) -> pd.DataFrame:
     X_train, X_test, info = start(ctx, "hyperparams")
     y_train, y_test = ctx.ds.y_train, ctx.ds.y_test
-    gamma_scale = 1.0 / (X_train.shape[1] * X_train.var())  # what gamma="scale" uses
+    gamma_scale = scale_gamma(X_train)
 
+    dev = ctx.device
     rows = []
     for C in [0.001, 0.01, 0.1, 1, 10]:
-        rows.append(evaluate(f"linear C={C:g}", svc("linear", C), X_train, y_train, X_test,
+        rows.append(evaluate(f"linear C={C:g}", svc("linear", C, dev), X_train, y_train, X_test,
                              y_test, kernel="linear", param="C", value=C)[0])
     for C in [0.01, 0.1, 1, 10, 100]:
-        rows.append(evaluate(f"rbf C={C:g}", svc("rbf", C), X_train, y_train, X_test, y_test,
-                             kernel="rbf", param="C", value=C)[0])
+        rows.append(evaluate(f"rbf C={C:g}", svc("rbf", C, dev, gamma=gamma_scale), X_train,
+                             y_train, X_test, y_test, kernel="rbf", param="C", value=C)[0])
     for factor in [0.01, 0.1, 1, 10, 100]:
         gamma = factor * gamma_scale
-        rows.append(evaluate(f"rbf gamma={gamma:.2g}", svc("rbf", 10, gamma=gamma), X_train,
-                             y_train, X_test, y_test, kernel="rbf", param="gamma",
+        rows.append(evaluate(f"rbf gamma={gamma:.2g}", svc("rbf", 10, dev, gamma=gamma),
+                             X_train, y_train, X_test, y_test, kernel="rbf", param="gamma",
                              value=gamma)[0])
     for degree in [1, 2, 3, 4, 5]:
-        rows.append(evaluate(f"poly degree={degree}", svc("poly", degree=degree, coef0=1),
+        rows.append(evaluate(f"poly degree={degree}", svc("poly", 1.0, dev, gamma=gamma_scale,
+                                                          degree=degree, coef0=1),
                              X_train, y_train, X_test, y_test, kernel="poly", param="degree",
                              value=degree)[0])
     df = save(ctx, pd.DataFrame(rows), "Hyper-parameters",
@@ -505,6 +553,114 @@ def run_scratch(ctx: Context, pair: tuple[int, int] = (0, 5)) -> pd.DataFrame:
     return df_m
 
 
+# --------------------------------------------------------------------------------------
+# final: the best configuration, chosen with CV, trained once on the whole training set
+# --------------------------------------------------------------------------------------
+# The earlier experiments fix the kernel (RBF), the scaler (standard, all scalers were within
+# 0.1 % for the RBF SVM) and gamma ("scale" lies inside the best band of the grid search).
+# What is still open is the multi-class strategy and C, so only these are compared here.
+FINAL_CANDIDATES = [("ovo", 1.0), ("ovo", 10.0), ("ovr", 1.0), ("ovr", 10.0)]
+
+
+def final_name(strategy: str, C: float) -> str:
+    return f"SVM rbf C={C:g}, {'one-vs-one' if strategy == 'ovo' else 'one-vs-rest'}"
+
+
+def cpu_rbf_svm(strategy: str, C: float, n_jobs: int = 1):
+    """scikit-learn / libsvm. ``SVC`` itself is one-vs-one."""
+    model = svc("rbf", C)
+    return model if strategy == "ovo" else OneVsRestClassifier(model, n_jobs=n_jobs)
+
+
+def gpu_rbf_svm(strategy: str, C: float, gamma: float):
+    """The same SVM with RAPIDS cuML on an NVIDIA GPU (optional dependency)."""
+    return svc("rbf", C, "gpu", gamma=gamma, decision_function_shape=strategy)
+
+
+def run_final(ctx: Context, select_fraction: float = 0.1, device: str = "cpu") -> pd.DataFrame:
+    """1. Choose strategy and C with stratified 5-fold CV on ``select_fraction`` of the
+    training set (CPU, the same folds as the ``cv`` experiment).
+    2. With ``device="gpu"``: fit the chosen model on that subset with libsvm and with cuML,
+    to check that the GPU gives the same model.
+    3. Fit the chosen model once on the whole training set, next to 1-NN, 3-NN and NCC.
+    """
+    if ctx.out.exists():
+        shutil.rmtree(ctx.out)
+    ctx.out.mkdir(parents=True)
+    ds = ctx.ds
+
+    # ---- 1. model selection with cross-validation (the test set is not used)
+    sel = (np.arange(len(ds.y_train)) if select_fraction >= 1
+           else stratified_subsample(ds.y_train, select_fraction, ctx.seed))
+    X_sel, y_sel = to_features(ds.images_train[sel]), ds.y_train[sel]
+    k = safe_n_splits(y_sel, 5)
+    if k < 2:
+        raise ValueError("Every class needs at least 2 images for cross-validation; "
+                         "use a larger --select-fraction.")
+    folds = StratifiedKFold(k, shuffle=True, random_state=ctx.seed)
+    print(f"\n=== final ===\nModel selection: {len(FINAL_CANDIDATES)} candidates x {k} folds "
+          f"on {len(sel)} training images")
+    rows = []
+    for strategy, C in FINAL_CANDIDATES:
+        pipe = Pipeline([("scaler", StandardScaler()),
+                         ("pca", PCA(PCA_VARIANCE, svd_solver="full", random_state=ctx.seed)),
+                         ("svm", cpu_rbf_svm(strategy, C))], memory=str(ctx.out / "cache"))
+        cv = cross_validate(pipe, X_sel, y_sel, cv=folds, n_jobs=ctx.n_jobs,
+                            return_train_score=True)
+        rows.append({"model": final_name(strategy, C), "strategy": strategy, "C": C,
+                     "mean_train_acc": cv["train_score"].mean(),
+                     "mean_cv_acc": cv["test_score"].mean(),
+                     "std_cv_acc": cv["test_score"].std(),
+                     "mean_fit_time_s": cv["fit_time"].mean()})
+        print(f"  {rows[-1]['model']:<32} cv={rows[-1]['mean_cv_acc']:.4f} "
+              f"+- {rows[-1]['std_cv_acc']:.4f}")
+    shutil.rmtree(ctx.out / "cache", ignore_errors=True)
+    selection = pd.DataFrame(rows)
+    best = selection.loc[selection["mean_cv_acc"].idxmax()]
+    strategy, C = str(best["strategy"]), float(best["C"])
+    chosen = final_name(strategy, C)
+    save(ctx, selection, f"Model selection: RBF SVM, {k}-fold CV on {len(sel)} training images",
+         f"Dataset `{ds.name}`. gamma = 'scale', standard scaling + PCA "
+         f"({PCA_VARIANCE:.0%}) inside the pipeline. Chosen: **{chosen}** "
+         f"(CV accuracy {best['mean_cv_acc']:.4f}).", name="selection")
+
+    # ---- 2. GPU check: the chosen model on the selection subset, libsvm vs cuML
+    if device == "gpu" and len(sel) < len(ds.y_train):
+        X_tr, X_te, _ = pca_features(X_sel, ds.X_test, seed=ctx.seed)
+        gamma = scale_gamma(X_tr)
+        check = [evaluate(f"{chosen} (CPU, libsvm)", cpu_rbf_svm(strategy, C, ctx.n_jobs),
+                          X_tr, y_sel, X_te, ds.y_test, device="cpu")[0],
+                 evaluate(f"{chosen} (GPU, cuML)", gpu_rbf_svm(strategy, C, gamma),
+                          X_tr, y_sel, X_te, ds.y_test, device="gpu")[0]]
+        save(ctx, pd.DataFrame(check), "CPU vs GPU on the same training images",
+             f"The chosen model trained on the {len(sel)} selection images, tested on the "
+             f"full test set.", name="gpu_check")
+
+    # ---- 3. the chosen model on the whole training set
+    X_train, X_test, pca = pca_features(ds.X_train, ds.X_test, seed=ctx.seed)
+    gamma = scale_gamma(X_train)
+    svm_name = f"{chosen} ({device.upper()})"
+    models = {svm_name: (gpu_rbf_svm(strategy, C, gamma) if device == "gpu"
+                         else cpu_rbf_svm(strategy, C, ctx.n_jobs)),
+              **baselines(ctx.n_jobs)}
+    rows, preds = [], {}
+    for name, model in models.items():
+        row, preds[name] = evaluate(name, model, X_train, ds.y_train, X_test, ds.y_test,
+                                    device=device if name == svm_name else "cpu")
+        rows.append(row)
+    info = (f"Dataset `{ds.name}`: {len(ds.y_train)} training / {len(ds.y_test)} test images, "
+            f"{ds.n_classes} classes, {X_sel.shape[1]} pixels -> {pca.n_components_} PCA "
+            f"components ({PCA_VARIANCE:.0%} of the variance); gamma='scale' = {gamma:.3g}. "
+            f"For one-vs-rest the support vectors are summed over the binary SVMs.")
+    df = save(ctx, pd.DataFrame(rows), "Final model on the whole training set", info)
+    plots.confusion(confusion_matrix(ds.y_test, preds[svm_name]), ds.class_names,
+                    ctx.out / "confusion_best_svm.png", title=f"{svm_name} (test set)")
+    plot_examples(ctx, preds[svm_name], svm_name)
+    plots.bars(df, "model", ["train_acc", "test_acc"], ctx.out / "accuracy.png",
+               title=f"Whole training set: train / test accuracy ({ds.name})")
+    return df
+
+
 EXPERIMENTS = {
     "kernels": run_kernels,
     "hyperparams": run_hyperparams,
@@ -513,4 +669,5 @@ EXPERIMENTS = {
     "multiclass": run_multiclass,
     "scratch": run_scratch,
     "subsets": run_subsets,
+    "final": run_final,
 }

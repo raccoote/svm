@@ -28,6 +28,8 @@ def test_experiment_runs(name, tmp_path):
         df = EXPERIMENTS[name](ctx, (0, 1))
     elif name == "subsets":
         df = EXPERIMENTS[name](ctx, (0.25, 1.0))
+    elif name == "final":
+        df = EXPERIMENTS[name](ctx, 0.5)
     else:
         df = EXPERIMENTS[name](ctx)
     assert len(df) > 0

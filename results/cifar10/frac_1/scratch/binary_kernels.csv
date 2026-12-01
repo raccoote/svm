@@ -1,0 +1,9 @@
+model,device,kernel,implementation,train_acc,test_acc,fit_time_s,predict_time_s,n_support_vectors
+scratch dual linear,cpu,linear,scratch,0.7621,0.7625,1.552651461912319,0.021870956989005208,8429
+sklearn SVC linear,cpu,linear,sklearn,0.847,0.8435,82.2328133659903,0.10036310297437012,4003
+scratch dual poly,cpu,poly,scratch,0.9632,0.914,2.5837120830547065,0.03986434591934085,3016
+sklearn SVC poly,cpu,poly,sklearn,0.9636,0.912,0.8749638949520886,0.08410800783894956,2845
+scratch dual rbf,cpu,rbf,scratch,0.9362,0.9025,4.996125699952245,0.03659818787127733,3570
+sklearn SVC rbf,cpu,rbf,sklearn,0.9364,0.903,0.9305275978986174,0.23608499811962247,3532
+scratch dual sigmoid,cpu,sigmoid,scratch,0.5943,0.5735,2.0630636089481413,0.03536695195361972,4083
+sklearn SVC sigmoid,cpu,sigmoid,sklearn,0.5941,0.5735,1.5584796420298517,0.24600734398700297,4090

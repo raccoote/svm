@@ -1,0 +1,6 @@
+model,device,implementation,train_acc,test_acc,fit_time_s,predict_time_s,n_support_vectors
+linear primal (SGD),cpu,scratch,0.8405,0.8375,0.9984173099510372,5.4060015827417374e-05,
+kernel dual (rbf),cpu,scratch,0.9362,0.9025,5.648840090958402,0.032030252972617745,3570.0
+kernel primal (rbf),cpu,scratch,0.8526,0.856,8.648871066980064,0.10964256105944514,
+sklearn SVC linear,cpu,sklearn,0.847,0.8435,84.28588283900172,0.10102899093180895,4003.0
+sklearn SVC rbf,cpu,sklearn,0.9364,0.903,0.9087307420559227,0.21559500717557967,3532.0

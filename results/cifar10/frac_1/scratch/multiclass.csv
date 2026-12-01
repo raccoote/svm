@@ -1,0 +1,6 @@
+model,device,train_acc,test_acc,fit_time_s,predict_time_s,n_support_vectors
+"linear primal (SGD), OvR",cpu,0.3254,0.3043,10.136583667015657,0.03631883813068271,
+"kernel dual (rbf), OvR",cpu,0.8452,0.481,48.05623483285308,1.8567035719752312,
+"kernel primal (rbf), OvR",cpu,0.2907,0.2758,73.44304927205667,6.058722695102915,
+sklearn SVC rbf (OvO),cpu,0.6661,0.4685,3.0318943690508604,4.269264708971605,9374.0
+sklearn OneVsRest(SVC rbf),cpu,0.8455,0.4797,4.360523012001067,11.71726610395126,31129.0

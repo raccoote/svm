@@ -4,6 +4,8 @@
     uv run python -m svm_assignment run kernels --dataset cifar10 --fraction 0.1
     uv run python -m svm_assignment run subsets --dataset pokemon --fractions 0.01 0.1 1
     uv run python -m svm_assignment run all --dataset cifar10 --fraction 0.01
+    uv run python -m svm_assignment run final --dataset cifar10 --fraction 1 --device gpu
+    .venv-gpu/bin/python -m svm_assignment run kernels --dataset cifar10 --fraction 1 --device gpu
 """
 
 from __future__ import annotations
@@ -39,6 +41,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--pair", type=int, nargs=2, default=[0, 5],
                      help="two class indices for the binary from-scratch SVMs "
                           "(CIFAR-10: 0 = airplane, 5 = dog)")
+    run.add_argument("--select-fraction", type=float, default=0.1,
+                     help="'final': fraction of the training set used to choose the model "
+                          "with cross-validation")
+    run.add_argument("--device", choices=["cpu", "gpu"], default="cpu",
+                     help="'kernels', 'hyperparams', 'final': train the SVMs with scikit-learn "
+                          "(cpu) or cuML (gpu); the baselines always run on the CPU")
     run.add_argument("--n-jobs", type=int, default=1, help="CPU cores (-1 = all)")
     run.add_argument("--seed", type=int, default=42)
     return parser
@@ -48,14 +56,19 @@ def run_experiment(name: str, args) -> None:
     if name == "subsets":
         ds = load_dataset(args.dataset, 1.0, args.seed)
         out = RESULTS_DIR / args.dataset / "subsets"
-        ctx = Context(ds, out, args.seed, args.n_jobs, args.epochs)
+        ctx = Context(ds, out, args.seed, args.n_jobs, args.epochs, args.device)
         EXPERIMENTS[name](ctx, args.fractions)
         return
     ds = load_dataset(args.dataset, args.fraction, args.seed)
-    out = RESULTS_DIR / args.dataset / f"frac_{args.fraction:g}" / name
-    ctx = Context(ds, out, args.seed, args.n_jobs, args.epochs)
+    # GPU runs of kernels / hyperparams get their own folder (e.g. kernels_gpu), next to the
+    # CPU results. `final` records the device in its tables.
+    folder = f"{name}_gpu" if args.device == "gpu" and name in ("kernels", "hyperparams") else name
+    out = RESULTS_DIR / args.dataset / f"frac_{args.fraction:g}" / folder
+    ctx = Context(ds, out, args.seed, args.n_jobs, args.epochs, args.device)
     if name == "scratch":
         EXPERIMENTS[name](ctx, tuple(args.pair))
+    elif name == "final":
+        EXPERIMENTS[name](ctx, args.select_fraction, args.device)
     else:
         EXPERIMENTS[name](ctx)
     print(f"Results saved in {out}")
@@ -68,7 +81,9 @@ def main(argv: list[str] | None = None) -> int:
         plots.class_counts(counts, RESULTS_DIR / "pokemon" / "class_counts.png",
                            title=f"Images per class (the {len(counts)} kept Pokemon classes)")
         return 0
-    names = list(EXPERIMENTS) if args.experiment == "all" else [args.experiment]
+    # `all` = the seven experiments of the assignment; `final` is run on its own.
+    names = ([n for n in EXPERIMENTS if n != "final"] if args.experiment == "all"
+             else [args.experiment])
     for name in names:
         try:
             run_experiment(name, args)
